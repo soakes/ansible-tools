@@ -42,6 +42,18 @@
   keeping the mode and line endings. It refuses rather than guessing, and a refusal
   changes nothing.
 
+## README Banner and Social Card
+
+- `assets/ansible-tools-readme-hero.svg` and `assets/ansible-tools-social-card.png` come
+  from `scripts/readme/build_readme_hero.py`. Change the generator, never the files, and
+  rebuild with `make readme-hero`, which needs `uv` and Chrome or Chromium (set `CHROME`
+  if it isn't found). After changing the headline's words, measure them again with
+  `scripts/readme/measure_headline.py` and update `ADVANCE`.
+- The fonts and fontTools are pinned, so a rebuild with unchanged copy leaves both files
+  byte-identical. If they change anyway, something's wrong; don't commit them.
+- GitHub has no API for social previews, so whenever the card changes, the owner uploads
+  it by hand under Settings → General → Social preview. That step stays out of the README.
+
 ## Build, Lint, and Test Commands
 
 - Set up: `python3 -m venv .venv`, `. .venv/bin/activate`,

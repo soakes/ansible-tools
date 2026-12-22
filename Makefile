@@ -1,7 +1,7 @@
 PYTHON ?= python3
 CODE := src tests scripts
 
-.PHONY: fmt fmt-check lint test smoke build clean
+.PHONY: fmt fmt-check lint test smoke build readme-hero clean
 
 fmt:
 	$(PYTHON) -m black $(CODE)
@@ -24,6 +24,9 @@ smoke:
 
 build:
 	$(PYTHON) -m build
+
+readme-hero:
+	uv run scripts/readme/build_readme_hero.py
 
 clean:
 	rm -rf build dist src/*.egg-info

@@ -1,4 +1,8 @@
 <p align="center">
+  <img src="assets/ansible-tools-readme-hero.svg" width="960" alt="ansible-tools - read every secret, change one in place. avv prints a vars file with each !vault value decrypted, and avs sets one without an editor.">
+</p>
+
+<p align="center">
   <a href="https://github.com/soakes/homebrew-tap"><img src="https://img.shields.io/badge/Homebrew-tap-FBB040?style=flat-square&logo=homebrew&logoColor=black" alt="Homebrew tap"></a>
   <a href="https://www.python.org/"><img src="https://img.shields.io/badge/Python-3.12%2B-3776AB?style=flat-square&logo=python&logoColor=white" alt="Python 3.12+"></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-2EA043?style=flat-square" alt="License"></a>
