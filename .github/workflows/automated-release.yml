@@ -1,0 +1,281 @@
+name: Automated Release Candidate
+
+on:
+  workflow_run:
+    workflows:
+      - Build and Validate
+    types:
+      - completed
+  workflow_dispatch:
+
+concurrency:
+  group: automated-release-${{ github.ref }}
+  cancel-in-progress: false
+
+permissions:
+  actions: write
+  contents: write
+
+jobs:
+  tag:
+    name: Create Release Candidate Tag
+    if: |
+      github.event_name == 'workflow_dispatch' ||
+      (
+        github.event.workflow_run.conclusion == 'success' &&
+        github.event.workflow_run.event == 'push' &&
+        github.event.workflow_run.head_branch == 'main'
+      )
+    runs-on: ubuntu-latest
+    # The release Environment holds the App's key, and only main and v* tags may use it.
+    environment:
+      name: release
+      deployment: false
+
+    env:
+      RELEASE_SHA: ${{ github.event_name == 'workflow_dispatch' && github.sha || github.event.workflow_run.head_sha }}
+
+    steps:
+      # Only the release Environment holds SOAKES_AUTOMATION_PRIVATE_KEY.
+      - name: Check the release Environment's secrets arrive
+        env:
+          SOAKES_AUTOMATION_PRIVATE_KEY: ${{ secrets.SOAKES_AUTOMATION_PRIVATE_KEY }}
+        run: |
+          if [ -z "${SOAKES_AUTOMATION_PRIVATE_KEY}" ]; then
+            echo "::error::SOAKES_AUTOMATION_PRIVATE_KEY is empty: this job gets no secrets from the release Environment"
+            exit 1
+          fi
+
+      - name: Checkout repository
+        uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+          ref: ${{ env.RELEASE_SHA }}
+
+      - name: Fetch tags
+        run: git fetch --tags --force
+
+      - name: Skip if release tag already exists on HEAD
+        id: existing
+        run: |
+          existing_tag="$(git tag --points-at "${RELEASE_SHA}" --list 'v*' | head -n1 || true)"
+          if [ -n "${existing_tag}" ]; then
+            echo "release_required=false" >> "${GITHUB_OUTPUT}"
+            echo "existing_tag=${existing_tag}" >> "${GITHUB_OUTPUT}"
+          else
+            echo "release_required=true" >> "${GITHUB_OUTPUT}"
+          fi
+
+      - name: Compute next release tag
+        id: release
+        if: steps.existing.outputs.release_required == 'true'
+        run: |
+          while IFS='=' read -r key value; do
+            echo "${key}=${value}" >> "${GITHUB_OUTPUT}"
+          done < <(bash scripts/release/next-release.sh)
+
+      - name: Compute next prerelease tag
+        id: candidate
+        if: steps.existing.outputs.release_required == 'true' && steps.release.outputs.release_required == 'true'
+        run: |
+          stable_tag="${{ steps.release.outputs.next_tag }}"
+          latest_candidate="$(
+            git tag --list "${stable_tag}-rc.*" --sort=-v:refname \
+              | head -n1 || true
+          )"
+          rc_number=1
+          if [ -n "${latest_candidate}" ]; then
+            rc_number="${latest_candidate##*.}"
+            rc_number="$((rc_number + 1))"
+          fi
+          echo "stable_tag=${stable_tag}" >> "${GITHUB_OUTPUT}"
+          echo "candidate_tag=${stable_tag}-rc.${rc_number}" >> "${GITHUB_OUTPUT}"
+      # Updates from Dependabot, Renovate and this repository's workflows go all the way to stable.
+      # A release-bearing change a person merged stops at the candidate, for someone to promote.
+      - name: Check whether the release is only automated updates
+        id: authors
+        if: steps.existing.outputs.release_required == 'true' && steps.release.outputs.release_required == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: bash scripts/release/automated-only.sh "${{ steps.release.outputs.previous_tag }}" "${RELEASE_SHA}" >> "${GITHUB_OUTPUT}"
+
+      - name: Mint the soakes-automation token
+        id: app-token
+        if: steps.existing.outputs.release_required == 'true' && steps.release.outputs.release_required == 'true'
+        uses: actions/create-github-app-token@v3
+        with:
+          client-id: Iv23liVA7zbAFiS2iLc2
+          private-key: ${{ secrets.SOAKES_AUTOMATION_PRIVATE_KEY }}
+          permission-contents: write
+          permission-workflows: write
+
+      - name: Update release metadata on main
+        id: metadata
+        if: steps.existing.outputs.release_required == 'true' && steps.release.outputs.release_required == 'true'
+        env:
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+          RELEASE_AUTOMATION_TOKEN: ${{ steps.app-token.outputs.token }}
+        run: |
+          set -euo pipefail
+
+          git fetch origin "refs/heads/${DEFAULT_BRANCH}:refs/remotes/origin/${DEFAULT_BRANCH}" --force
+          remote_sha="$(git rev-parse "refs/remotes/origin/${DEFAULT_BRANCH}")"
+          if [ "${remote_sha}" != "${RELEASE_SHA}" ]; then
+            echo "main has moved from ${RELEASE_SHA} to ${remote_sha}; a newer release workflow run will handle it."
+            echo "updated=true" >> "${GITHUB_OUTPUT}"
+            echo "reason=stale-main" >> "${GITHUB_OUTPUT}"
+            exit 0
+          fi
+
+          bash scripts/release/update-release-metadata.sh "${{ steps.candidate.outputs.stable_tag }}"
+
+          if git diff --quiet -- src/ansible_tools/__init__.py src/ansible_tools/avv.py src/ansible_tools/avs.py; then
+            echo "updated=false" >> "${GITHUB_OUTPUT}"
+            exit 0
+          fi
+
+          if [ -z "${RELEASE_AUTOMATION_TOKEN:-}" ]; then
+            echo "RELEASE_AUTOMATION_TOKEN is required to push release metadata commits so follow-up validation workflows are triggered." >&2
+            exit 1
+          fi
+
+          git config user.name "soakes-automation[bot]"
+          git config user.email "372383869+soakes-automation[bot]@users.noreply.github.com"
+          git add src/ansible_tools/__init__.py src/ansible_tools/avv.py src/ansible_tools/avs.py
+          git commit -m "chore(release): update release metadata for ${{ steps.candidate.outputs.stable_tag }}"
+
+          status=0
+          GH_TOKEN="${RELEASE_AUTOMATION_TOKEN}" bash scripts/release/github-commit.sh "${DEFAULT_BRANCH}" "${RELEASE_SHA}" HEAD || status=$?
+          if [ "${status}" -eq 3 ]; then
+            echo "main moved while committing the release metadata update; a newer release workflow run will handle it."
+            echo "updated=true" >> "${GITHUB_OUTPUT}"
+            echo "reason=stale-main" >> "${GITHUB_OUTPUT}"
+            exit 0
+          elif [ "${status}" -ne 0 ]; then
+            exit 1
+          fi
+
+          echo "updated=true" >> "${GITHUB_OUTPUT}"
+          echo "reason=pushed" >> "${GITHUB_OUTPUT}"
+
+      - name: Create and push prerelease tag
+        if: steps.existing.outputs.release_required == 'true' && steps.release.outputs.release_required == 'true' && steps.metadata.outputs.updated != 'true'
+        env:
+          DEFAULT_GH_TOKEN: ${{ github.token }}
+          RELEASE_AUTOMATION_TOKEN: ${{ steps.app-token.outputs.token }}
+        run: |
+          set -euo pipefail
+
+          push_token="${RELEASE_AUTOMATION_TOKEN:-${DEFAULT_GH_TOKEN}}"
+          git config user.name "soakes-automation[bot]"
+          git config user.email "372383869+soakes-automation[bot]@users.noreply.github.com"
+          git tag -a "${{ steps.candidate.outputs.candidate_tag }}" -m "Release candidate ${{ steps.candidate.outputs.candidate_tag }}"
+          if ! git push "https://x-access-token:${push_token}@github.com/${GITHUB_REPOSITORY}.git" "refs/tags/${{ steps.candidate.outputs.candidate_tag }}" 2>push.err; then
+            cat push.err >&2
+            if grep -Fq "without 'workflows' permission" push.err && [ -z "${RELEASE_AUTOMATION_TOKEN:-}" ]; then
+              echo "Add a RELEASE_AUTOMATION_TOKEN secret with contents and workflows write access for automated release tags." >&2
+            fi
+            exit 1
+          fi
+
+      - name: Dispatch prerelease publish workflow
+        if: steps.existing.outputs.release_required == 'true' && steps.release.outputs.release_required == 'true' && steps.metadata.outputs.updated != 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_AUTOMATION_TOKEN: ${{ steps.app-token.outputs.token }}
+        run: |
+          set -euo pipefail
+
+          if [ -n "${RELEASE_AUTOMATION_TOKEN:-}" ]; then
+            echo "RELEASE_AUTOMATION_TOKEN is configured; tag push events should trigger release publishing."
+            exit 0
+          fi
+
+          gh workflow run release-assets.yml \
+            --ref "${{ steps.candidate.outputs.candidate_tag }}" \
+            -f release_ref="${{ steps.candidate.outputs.candidate_tag }}"
+
+      - name: Wait for prerelease publish workflow
+        if: steps.existing.outputs.release_required == 'true' && steps.release.outputs.release_required == 'true' && steps.metadata.outputs.updated != 'true'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          bash scripts/release/wait-for-tag-workflow-runs.sh \
+            "${{ steps.candidate.outputs.candidate_tag }}" \
+            "${RELEASE_SHA}" \
+            release-assets.yml
+
+      # The candidate's publish workflows passed, so the same commit becomes the stable release.
+      # Installation tokens last an hour, and the wait above can be long, so this one is new.
+      - name: Mint the soakes-automation token
+        id: app-token-stable
+        if: steps.existing.outputs.release_required == 'true' && steps.release.outputs.release_required == 'true' && steps.metadata.outputs.updated != 'true' && steps.authors.outputs.automated_only == 'true'
+        uses: actions/create-github-app-token@v3
+        with:
+          client-id: Iv23liVA7zbAFiS2iLc2
+          private-key: ${{ secrets.SOAKES_AUTOMATION_PRIVATE_KEY }}
+          permission-contents: write
+          permission-workflows: write
+
+      - name: Create and push stable tag
+        if: steps.existing.outputs.release_required == 'true' && steps.release.outputs.release_required == 'true' && steps.metadata.outputs.updated != 'true' && steps.authors.outputs.automated_only == 'true'
+        env:
+          RELEASE_AUTOMATION_TOKEN: ${{ steps.app-token-stable.outputs.token }}
+        run: |
+          set -euo pipefail
+
+          # A tag pushed with GITHUB_TOKEN wouldn't start the stable publish workflows.
+          if [ -z "${RELEASE_AUTOMATION_TOKEN:-}" ]; then
+            echo "RELEASE_AUTOMATION_TOKEN is required to push the stable tag so its publish workflows run." >&2
+            exit 1
+          fi
+
+          git config user.name "soakes-automation[bot]"
+          git config user.email "372383869+soakes-automation[bot]@users.noreply.github.com"
+          git tag -a "${{ steps.candidate.outputs.stable_tag }}" "${RELEASE_SHA}" -m "Release ${{ steps.candidate.outputs.stable_tag }}"
+          git push "https://x-access-token:${RELEASE_AUTOMATION_TOKEN}@github.com/${GITHUB_REPOSITORY}.git" \
+            "refs/tags/${{ steps.candidate.outputs.stable_tag }}"
+
+      - name: Wait for stable publish workflows
+        if: steps.existing.outputs.release_required == 'true' && steps.release.outputs.release_required == 'true' && steps.metadata.outputs.updated != 'true' && steps.authors.outputs.automated_only == 'true'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          bash scripts/release/wait-for-tag-workflow-runs.sh \
+            "${{ steps.candidate.outputs.stable_tag }}" \
+            "${RELEASE_SHA}" \
+            release-assets.yml \
+            publish-homebrew-formula.yml
+
+      - name: Write workflow summary
+        run: |
+          if [ "${{ steps.existing.outputs.release_required }}" = "false" ]; then
+            printf "Release tag already present on HEAD: \`%s\`\n" "${{ steps.existing.outputs.existing_tag }}" >> "${GITHUB_STEP_SUMMARY}"
+            exit 0
+          fi
+
+          if [ "${{ steps.release.outputs.release_required }}" != "true" ]; then
+            printf "No releasable commits were found since \`%s\`; skipping automated RC tagging.\n" "${{ steps.release.outputs.previous_tag }}" >> "${GITHUB_STEP_SUMMARY}"
+            exit 0
+          fi
+
+          if [ "${{ steps.metadata.outputs.updated }}" = "true" ]; then
+            printf "Updated release metadata for \`%s\` (%s); release tagging will continue after the metadata commit validates on \`main\`.\n" \
+              "${{ steps.candidate.outputs.stable_tag }}" \
+              "${{ steps.metadata.outputs.reason }}" >> "${GITHUB_STEP_SUMMARY}"
+            exit 0
+          fi
+
+          if [ "${{ steps.authors.outputs.automated_only }}" != "true" ]; then
+            printf "Created release candidate \`%s\` for \`%s\` and validated its publish path. It includes %s release-bearing change(s) that people merged, so promote it with the \`Promote Release Candidate\` workflow when it is ready.\n" \
+              "${{ steps.candidate.outputs.candidate_tag }}" \
+              "${{ steps.candidate.outputs.stable_tag }}" \
+              "${{ steps.authors.outputs.human_commits }}" >> "${GITHUB_STEP_SUMMARY}"
+            exit 0
+          fi
+          printf "Created automated release candidate \`%s\`, validated the prerelease publish path, and promoted it to stable \`%s\` (%s bump from \`%s\`).\n" \
+            "${{ steps.candidate.outputs.candidate_tag }}" \
+            "${{ steps.candidate.outputs.stable_tag }}" \
+            "${{ steps.release.outputs.bump }}" \
+            "${{ steps.release.outputs.previous_tag }}" >> "${GITHUB_STEP_SUMMARY}"

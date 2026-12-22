@@ -39,6 +39,10 @@ with `uv` or `pipx`, and make sure `ansible-vault` is on your `PATH`:
 uv tool install git+https://github.com/soakes/ansible-tools
 ```
 
+Each [release](https://github.com/soakes/ansible-tools/releases) has the sdist and the
+wheel, with their SHA-256 sums in `sha256sums.txt`, if you'd rather install a particular
+version from its wheel.
+
 ## Try it
 
 This makes a throwaway vault password and vars file, sets a vaulted key in it, and reads

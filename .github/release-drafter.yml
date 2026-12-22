@@ -1,0 +1,146 @@
+name-template: "v$RESOLVED_VERSION"
+tag-template: "v$RESOLVED_VERSION"
+change-template: "- $CHANGE_TITLE ([$CHANGE_REFERENCE]($CHANGE_URL))"
+change-title-escapes: '\<*_&@`'
+categories:
+  - title: "Breaking Changes"
+    when:
+      labels:
+        - breaking
+  - title: "Features"
+    when:
+      labels:
+        - enhancement
+  - title: "Fixes"
+    when:
+      labels:
+        - bug
+  - title: "Packaging and Delivery"
+    when:
+      labels:
+        - packaging
+  - title: "Release Workflow"
+    when:
+      labels:
+        - release
+  - title: "CI and Automation"
+    when:
+      labels:
+        - ci
+        - github-actions
+  - title: "Dependencies"
+    collapse-after: 3
+    when:
+      labels:
+        - dependencies
+  - title: "Documentation"
+    when:
+      labels:
+        - documentation
+  - title: "Maintenance"
+    when:
+      labels:
+        - maintenance
+  - type: pre-exclude
+    when:
+      labels:
+        - skip-changelog
+  # Documentation, CI and maintenance labels can still appear in grouped release notes when they
+  # ship alongside release-bearing work, but `scripts/release/next-release.sh` is the gating source
+  # of truth for whether a new draft or tag should exist at all.
+  - type: version-resolver
+    semver-increment: major
+    when:
+      labels:
+        - breaking
+  - type: version-resolver
+    semver-increment: minor
+    when:
+      labels:
+        - enhancement
+  - type: version-resolver
+    semver-increment: patch
+    when:
+      labels:
+        - bug
+        - dependencies
+        - packaging
+        - release
+        - security
+autolabeler:
+  - label: breaking
+    title:
+      - '/^[A-Za-z0-9][A-Za-z0-9-]*(\([^)]+\))?!:/'
+    body:
+      - '/BREAKING CHANGE:/'
+  - label: enhancement
+    title:
+      - '/^feat(\([^)]+\))?:/i'
+    branch:
+      - '/^feat\/.+/'
+      - '/^feature\/.+/'
+  - label: bug
+    title:
+      - '/^(fix|perf|revert)(\([^)]+\))?:/i'
+    branch:
+      - '/^fix\/.+/'
+      - '/^bugfix\/.+/'
+  - label: documentation
+    title:
+      - '/^docs(\([^)]+\))?:/i'
+    files:
+      - "README.md"
+      - "**/*.md"
+  - label: ci
+    title:
+      - '/^ci(\([^)]+\))?:/i'
+      - '/^fix\(ci\):/i'
+  - label: release
+    title:
+      - '/^fix\(release\):/i'
+      - '/^release(\([^)]+\))?:/i'
+    files:
+      - "scripts/release/check-version-consistency.sh"
+      - "scripts/release/next-release.sh"
+      - "scripts/release/generate-release-notes.sh"
+      - "scripts/release/update-release-metadata.sh"
+      - "scripts/release/wait-for-tag-workflow-runs.sh"
+      - ".github/release-drafter.yml"
+      - ".github/workflows/automated-release.yml"
+      - ".github/workflows/promote-release.yml"
+      - ".github/workflows/release-assets.yml"
+  - label: dependencies
+    branch:
+      - '/^dependabot\/.+/'
+    title:
+      - '/^(deps|build)(\([^)]+\))?: bump /i'
+      - '/^chore: refresh /i'
+  - label: github-actions
+    files:
+      - ".github/workflows/**/*"
+      - ".github/dependabot.yml"
+  - label: python
+    files:
+      - "src/**/*"
+      - "tests/**/*"
+      - "pyproject.toml"
+  - label: packaging
+    title:
+      - '/^(packaging|build)(\([^)]+\))?:/i'
+    files:
+      - "scripts/release/render_formula.py"
+      - ".github/workflows/publish-homebrew-formula.yml"
+  - label: maintenance
+    title:
+      - '/^(chore|refactor|test)(\([^)]+\))?:/i'
+template: |
+  ## Included Changes
+
+  $CHANGES
+
+  ## Published Artifacts
+
+  - Source distribution `ansible_tools-$RESOLVED_VERSION.tar.gz`
+  - Wheel `ansible_tools-$RESOLVED_VERSION-py3-none-any.whl`
+  - Stable releases also update the Homebrew formula in soakes/homebrew-tap
+  - `sha256sums.txt`

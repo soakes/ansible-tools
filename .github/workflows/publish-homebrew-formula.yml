@@ -1,0 +1,162 @@
+name: Publish Homebrew Formula
+
+on:
+  push:
+    tags:
+      - v*
+  workflow_dispatch:
+    inputs:
+      release_ref:
+        description: Stable release tag to publish, for example v1.0.0
+        required: false
+        type: string
+
+concurrency:
+  group: publish-homebrew-${{ startsWith(github.ref, 'refs/tags/') && github.ref_name || inputs.release_ref || github.ref_name }}
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+env:
+  CHECKOUT_REF: ${{ github.event_name == 'workflow_dispatch' && inputs.release_ref || github.sha }}
+  RELEASE_REF: ${{ github.event_name == 'workflow_dispatch' && inputs.release_ref || github.ref_name }}
+
+jobs:
+  verify-release-tag:
+    name: Verify Release Tag
+    if: |
+      (startsWith(github.ref, 'refs/tags/v') && !contains(github.ref_name, '-rc.')) ||
+      (github.event_name == 'workflow_dispatch' && startsWith(inputs.release_ref || '', 'v') && !contains(inputs.release_ref || '', '-rc.'))
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+          ref: ${{ env.CHECKOUT_REF }}
+
+      - name: Ensure release tag points to main
+        env:
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+        run: |
+          default_branch="${DEFAULT_BRANCH}"
+          release_commit="$(git rev-parse HEAD^0)"
+
+          git fetch origin "${default_branch}:refs/remotes/origin/${default_branch}" --force
+          git merge-base --is-ancestor "${release_commit}" "refs/remotes/origin/${default_branch}"
+
+      - name: Ensure source versions match release tag
+        run: bash scripts/release/check-version-consistency.sh "${RELEASE_REF}"
+
+  publish:
+    name: Publish Homebrew Formula
+    if: |
+      (startsWith(github.ref, 'refs/tags/v') && !contains(github.ref_name, '-rc.')) ||
+      (github.event_name == 'workflow_dispatch' && startsWith(inputs.release_ref || '', 'v') && !contains(inputs.release_ref || '', '-rc.'))
+    needs:
+      - verify-release-tag
+    runs-on: ubuntu-latest
+    # The release Environment holds the App's key, and only main and v* tags may use it.
+    environment:
+      name: release
+      deployment: false
+    permissions:
+      contents: write
+
+    steps:
+      # Only the release Environment holds SOAKES_AUTOMATION_PRIVATE_KEY.
+      - name: Check the release Environment's secrets arrive
+        env:
+          SOAKES_AUTOMATION_PRIVATE_KEY: ${{ secrets.SOAKES_AUTOMATION_PRIVATE_KEY }}
+        run: |
+          if [ -z "${SOAKES_AUTOMATION_PRIVATE_KEY}" ]; then
+            echo "::error::SOAKES_AUTOMATION_PRIVATE_KEY is empty: this job gets no secrets from the release Environment"
+            exit 1
+          fi
+
+      - name: Checkout repository
+        uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+          ref: ${{ env.CHECKOUT_REF }}
+
+      - name: Resolve release sdist SHA256
+        id: formula
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          version="${RELEASE_REF#v}"
+          sdist="ansible_tools-${version}.tar.gz"
+
+          # Release Assets runs on the same tag, and the checksums are the last thing it uploads.
+          for attempt in $(seq 1 30); do
+            if checksums="$(gh release download "${RELEASE_REF}" --pattern 'sha256sums.txt' --output - 2>/dev/null)"; then
+              break
+            fi
+            echo "Waiting for release assets (attempt ${attempt}/30)..."
+            sleep 10
+          done
+
+          sha256="$(echo "${checksums}" | awk -v sdist="./${sdist}" '$2 == sdist { print $1 }')"
+
+          if [ -z "${sha256}" ]; then
+            echo "Could not find SHA256 for ${sdist} in release checksums" >&2
+            exit 1
+          fi
+
+          {
+            echo "version=${version}"
+            echo "sha256=${sha256}"
+          } >> "${GITHUB_OUTPUT}"
+
+      - name: Render the formula
+        env:
+          VERSION: ${{ steps.formula.outputs.version }}
+          SHA256: ${{ steps.formula.outputs.sha256 }}
+        run: |
+          python3 scripts/release/render_formula.py \
+            "https://github.com/${GITHUB_REPOSITORY}/releases/download/v${VERSION}/ansible_tools-${VERSION}.tar.gz" \
+            "${SHA256}" > "${RUNNER_TEMP}/ansible-tools.rb"
+
+      - name: Mint the soakes-automation token
+        id: app-token
+        uses: actions/create-github-app-token@v3
+        with:
+          client-id: Iv23liVA7zbAFiS2iLc2
+          private-key: ${{ secrets.SOAKES_AUTOMATION_PRIVATE_KEY }}
+          owner: soakes
+          repositories: homebrew-tap
+          permission-contents: write
+
+      - name: Publish the formula to the tap
+        env:
+          GH_TOKEN: ${{ steps.app-token.outputs.token }}
+        run: |
+          version="${{ steps.formula.outputs.version }}"
+          tap_repo="${{ github.repository_owner }}/homebrew-tap"
+
+          tmpdir="$(mktemp -d)"
+          trap 'rm -rf "${tmpdir}"' EXIT
+
+          gh repo clone "${tap_repo}" "${tmpdir}/tap" -- --depth=1
+          mkdir -p "${tmpdir}/tap/Formula"
+          cp "${RUNNER_TEMP}/ansible-tools.rb" "${tmpdir}/tap/Formula/ansible-tools.rb"
+
+          cd "${tmpdir}/tap"
+          git config user.name "soakes-automation[bot]"
+          git config user.email "372383869+soakes-automation[bot]@users.noreply.github.com"
+          git add Formula/ansible-tools.rb
+          git diff --cached --quiet && echo "No formula changes" && exit 0
+          git commit -m "chore: update ansible-tools formula for v${version}"
+          git remote set-url origin "https://x-access-token:${GH_TOKEN}@github.com/${tap_repo}.git"
+          # Other tools publish to the same tap, but never to this formula's file, so a rebase is safe.
+          for attempt in $(seq 1 5); do
+            git push && exit 0
+            echo "Push rejected (attempt ${attempt}/5); rebasing onto the tap's latest commit..."
+            sleep $((attempt * 5))
+            git pull --rebase
+          done
+          exit 1

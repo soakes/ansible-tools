@@ -1,0 +1,558 @@
+name: Automation Auto Merge
+
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: "0 2 * * 0"
+  workflow_run:
+    workflows:
+      - Build and Validate
+    types:
+      - completed
+
+concurrency:
+  group: automation-auto-merge-${{ github.event.workflow_run.id || github.run_id }}
+  cancel-in-progress: false
+
+permissions:
+  checks: read
+  contents: write
+  issues: write
+  pull-requests: write
+  statuses: read
+
+jobs:
+  merge:
+    name: Review and Merge Automation Pull Requests
+    if: |
+      (
+        github.event_name == 'workflow_run' &&
+        (
+          github.event.workflow_run.event == 'pull_request' ||
+          github.event.workflow_run.event == 'workflow_dispatch'
+        )
+      ) ||
+      (
+        github.event_name != 'workflow_run' &&
+        github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
+      )
+    runs-on: ubuntu-latest
+    # The release Environment holds the App's key; this job runs on main, which it admits.
+    environment:
+      name: release
+      deployment: false
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+        with:
+          ref: ${{ github.event.repository.default_branch }}
+          persist-credentials: false
+
+      - name: Identify candidate pull requests
+        id: candidates
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+          WORKFLOW_RUN_PULL_REQUESTS: ${{ toJson(github.event.workflow_run.pull_requests) }}
+          WORKFLOW_RUN_HEAD_BRANCH: ${{ github.event.workflow_run.head_branch }}
+        run: |
+          set -euo pipefail
+
+          is_retryable_gh_error() {
+            case "$1" in
+              *"HTTP 5"*|*"No server is currently available"*|*"try resubmitting"*| \
+              *"Something went wrong while executing your query"*|*"TLS handshake timeout"*|*"i/o timeout"*| \
+              *"connection reset"*|*"connection refused"*|*"net/http: request canceled"*|*"EOF"*|*"rate limit"*)
+                return 0
+                ;;
+              *)
+                return 1
+                ;;
+            esac
+          }
+
+          gh_retry() {
+            local attempt delay max_attempts output status
+
+            attempt=1
+            delay=5
+            max_attempts=5
+
+            while true; do
+              if output="$("$@" 2>&1)"; then
+                printf '%s' "${output}"
+                return 0
+              else
+                status=$?
+              fi
+
+              if [ "${attempt}" -ge "${max_attempts}" ] || ! is_retryable_gh_error "${output}"; then
+                printf '%s\n' "${output}" >&2
+                return "${status}"
+              fi
+
+              printf 'GitHub API call failed transiently (attempt %s/%s), retrying in %ss: %s\n' \
+                "${attempt}" "${max_attempts}" "${delay}" "$(printf '%s' "${output}" | tail -n1)" >&2
+              sleep "${delay}"
+              attempt=$((attempt + 1))
+              delay=$((delay * 2))
+            done
+          }
+
+          if [ "${{ github.event_name }}" = "workflow_run" ]; then
+            prs="$(printf '%s\n' "${WORKFLOW_RUN_PULL_REQUESTS:-[]}" | jq -r '.[].number')"
+            prs="$(printf '%s\n' "${prs}" | sed '/^$/d')"
+            if [ -z "${prs}" ] && [ -n "${WORKFLOW_RUN_HEAD_BRANCH:-}" ]; then
+              prs="$(
+                gh_retry gh pr list --state open --head "${WORKFLOW_RUN_HEAD_BRANCH}" --json number,baseRefName \
+                  --jq '.[] | select(.baseRefName == "'"${DEFAULT_BRANCH}"'") | .number'
+              )"
+            fi
+          else
+            prs="$(
+              gh_retry gh pr list --state open --json number,author,baseRefName,headRefName \
+                --jq '.[] | select(.baseRefName == "'"${DEFAULT_BRANCH}"'" and (.author.login == "dependabot[bot]" or .author.login == "dependabot" or .author.login == "app/dependabot" or .author.login == "app/github-actions" or .author.login == "github-actions" or .author.login == "github-actions[bot]")) | .number'
+            )"
+          fi
+
+          prs="$(printf '%s\n' "${prs}" | sed '/^$/d' | sort -u)"
+          count="$(printf '%s\n' "${prs}" | sed '/^$/d' | wc -l | tr -d ' ')"
+
+          {
+            echo "count=${count}"
+            echo "prs<<EOF"
+            printf '%s\n' "${prs}"
+            echo "EOF"
+          } >> "${GITHUB_OUTPUT}"
+
+      - name: Mint the soakes-automation token
+        id: app-token
+        if: steps.candidates.outputs.count != '0'
+        uses: actions/create-github-app-token@v3
+        with:
+          client-id: Iv23liVA7zbAFiS2iLc2
+          private-key: ${{ secrets.SOAKES_AUTOMATION_PRIVATE_KEY }}
+          permission-contents: write
+          permission-pull-requests: write
+          permission-workflows: write
+          permission-actions: read
+
+      - name: Review and merge eligible pull requests
+        if: steps.candidates.outputs.count != '0'
+        env:
+          DEFAULT_GH_TOKEN: ${{ github.token }}
+          AUTOMATION_AUTOMERGE_TOKEN: ${{ steps.app-token.outputs.token }}
+          GH_REPO: ${{ github.repository }}
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+          CANDIDATE_PRS: ${{ steps.candidates.outputs.prs }}
+          TRIGGERING_HEAD_SHA: ${{ github.event.workflow_run.head_sha }}
+          TRIGGERING_CONCLUSION: ${{ github.event.workflow_run.conclusion }}
+        run: |
+          set -euo pipefail
+
+          export GH_TOKEN="${AUTOMATION_AUTOMERGE_TOKEN:-${DEFAULT_GH_TOKEN}}"
+
+          # shellcheck disable=SC2016
+          pr_query='
+          query($owner: String!, $name: String!, $number: Int!) {
+            repository(owner: $owner, name: $name) {
+              pullRequest(number: $number) {
+                number
+                title
+                url
+                state
+                isDraft
+                baseRefName
+                headRefOid
+                mergeable
+                mergeStateStatus
+                reviewDecision
+                author {
+                  login
+                }
+              }
+            }
+          }'
+
+          escape_markdown() {
+            printf '%s' "$1" | sed 's/|/\\|/g'
+          }
+
+          # A failed row goes in the issue the last step keeps (automated-pr-issue.sh).
+          summary_row() {
+            printf '| %s | %s | %s |\n' "$1" "$2" "$(escape_markdown "$3")" >> "${GITHUB_STEP_SUMMARY}"
+            if [ "$2" = failed ]; then
+              printf '::error::#%s failed: %s\n' "${pr_number}" "$(printf '%s' "$3" | sed 's/%/%25/g')"
+              printf '#%s: %s\n' "${pr_number}" "$3" >> "${RUNNER_TEMP}/merge-sweep-problems"
+            else
+              printf '#%s %s: %s\n' "${pr_number}" "$2" "$3"
+            fi
+          }
+
+          merge_result_detail() {
+            local title="$1"
+            local action="$2"
+            local validation_detail="$3"
+            local approval_detail="$4"
+
+            # The commit types scripts/release/next-release.sh counts as release-bearing.
+            # shellcheck disable=SC2016
+            if grep -Eq '^((feat|fix|perf|revert|build|deps|packaging|release)(\([^)]+\))?!?|[[:alnum:]][[:alnum:]-]*(\([^)]+\))?!):' <<<"${title}"; then
+              printf '%s%s%s' \
+                "${action} and left release-bearing conventional commit metadata intact for the automated release flow." \
+                "${validation_detail}" \
+                "${approval_detail}"
+            else
+              printf '%s%s%s' \
+                "${action} with the original conventional commit title preserved." \
+                "${validation_detail}" \
+                "${approval_detail}"
+            fi
+          }
+
+          latest_build_validate_run() {
+            local head_sha="$1"
+
+            gh run list \
+              --workflow "Build and Validate" \
+              --limit 100 \
+              --json databaseId,headSha,event,conclusion,url \
+              --jq '.[] | select((.event == "pull_request" or .event == "workflow_dispatch") and .headSha == "'"${head_sha}"'" and .conclusion == "success") | @base64' \
+              | head -n1
+          }
+
+          # "<what happened> <url>" when a head's newest run of a workflow didn't pass and none passed or is still going.
+          failed_run() {
+            gh api "repos/${GH_REPO}/actions/runs?head_sha=$2&per_page=100" --jq '
+              [.workflow_runs[] | select(.name == "'"$1"'" and (.event == "pull_request" or .event == "workflow_dispatch"))]
+              | select(length > 0 and all(.[]; .status == "completed" and .conclusion != "success"))
+              | max_by(.id)
+              | ({failure: "failed", timed_out: "timed out", startup_failure: "failed to start",
+                  action_required: "is waiting for approval", cancelled: "was cancelled"}[.conclusion] // empty)
+                + " " + .html_url'
+          }
+
+          # On a refusal, logs what GitHub said and keeps its answer in merge_output.
+          merge_once() {
+            local output
+            if output="$(gh pr merge "${merge_args[@]}" 2>&1)"; then
+              return 0
+            fi
+            printf 'GitHub refused to merge #%s:\n%s\n' "${pr_number}" "$(printf '%s\n' "${output}" | sed 's/^/  /')"
+            merge_output="${output}"
+            return 1
+          }
+
+          # GitHub refuses a merge while it recomputes mergeability after another one moves main,
+          # so a refusal is judged by the pull request's state once that has settled.
+          classify_refusal() {
+            local state mergeable merge_state head view=''
+            for _ in 1 2 3 4 5 6; do
+              sleep 5
+              if ! view="$(gh pr view "${pr_number}" --json state,mergeable,mergeStateStatus,headRefOid 2>&1)"; then
+                printf 'Could not read #%s back: %s\n' "${pr_number}" "$(printf '%s' "${view}" | tail -n1)"
+                view=''
+              elif jq -e '.state != "OPEN" or .mergeable != "UNKNOWN"' >/dev/null 2>&1 <<<"${view}"; then
+                break
+              fi
+            done
+            if ! jq -e . >/dev/null 2>&1 <<<"${view}"; then
+              view='{}'
+            fi
+            state="$(jq -r '.state // "unreadable"' <<<"${view}")"
+            mergeable="$(jq -r '.mergeable // "unknown"' <<<"${view}")"
+            merge_state="$(jq -r '.mergeStateStatus // "unknown"' <<<"${view}")"
+            head="$(jq -r '.headRefOid // ""' <<<"${view}")"
+
+            if [ "${state}" = MERGED ]; then
+              refusal=merged
+              refusal_reason='The pull request is merged.'
+            elif [ "${state}" = OPEN ] && [ "${head}" != "${head_sha}" ]; then
+              refusal=deferred
+              refusal_reason='Its head moved after validation; the run for the new head merges it.'
+            elif [ "${state}" = OPEN ] && { [ "${mergeable}" = CONFLICTING ] || [ "${merge_state}" = DIRTY ]; }; then
+              refusal=deferred
+              refusal_reason='It conflicts with main now; Dependabot rebases it or its refresh rebuilds it on main, and the next run merges it.'
+            elif [ "${state}" = OPEN ] && [ "${mergeable}" = MERGEABLE ]; then
+              refusal=retry
+              refusal_reason=''
+            else
+              refusal=failed
+              refusal_reason="The pull request is ${state} (mergeable ${mergeable}, ${merge_state})."
+            fi
+          }
+
+          record_merge() {
+            merged=$((merged + 1))
+            detail="$(merge_result_detail "${title}" 'Merged' "${validation_detail}" "${approval_detail}")"
+            summary_row "${link}" merged "${detail}"
+          }
+
+          {
+            printf '## Automation Auto Merge\n\n'
+            printf '| Pull Request | Result | Details |\n'
+            printf '| --- | --- | --- |\n'
+          } >> "${GITHUB_STEP_SUMMARY}"
+
+          merged=0
+          deferred=0
+          skipped=0
+          failed=0
+
+          while IFS= read -r pr_number; do
+            [ -n "${pr_number}" ] || continue
+
+            pr_json="$(
+              gh api graphql \
+                -f owner="${GITHUB_REPOSITORY_OWNER}" \
+                -f name="${GITHUB_REPOSITORY#*/}" \
+                -F number="${pr_number}" \
+                -f query="${pr_query}" \
+                --jq '.data.repository.pullRequest'
+            )"
+
+            if [ "${pr_json}" = "null" ]; then
+              skipped=$((skipped + 1))
+              summary_row "#${pr_number}" skipped "Pull request no longer exists."
+              continue
+            fi
+
+            title="$(jq -r '.title' <<<"${pr_json}")"
+            url="$(jq -r '.url' <<<"${pr_json}")"
+            link="[#${pr_number}](${url})"
+            author="$(jq -r '.author.login // ""' <<<"${pr_json}")"
+            state="$(jq -r '.state' <<<"${pr_json}")"
+            draft="$(jq -r '.isDraft' <<<"${pr_json}")"
+            base_ref="$(jq -r '.baseRefName' <<<"${pr_json}")"
+            head_sha="$(jq -r '.headRefOid // ""' <<<"${pr_json}")"
+            mergeable="$(jq -r '.mergeable' <<<"${pr_json}")"
+            merge_state_status="$(jq -r '.mergeStateStatus' <<<"${pr_json}")"
+            review_decision="$(jq -r '.reviewDecision // ""' <<<"${pr_json}")"
+
+            if [ "${author}" != "dependabot[bot]" ] && [ "${author}" != "dependabot" ] && [ "${author}" != "app/dependabot" ] && \
+              [ "${author}" != "app/github-actions" ] && [ "${author}" != "github-actions" ] && [ "${author}" != "github-actions[bot]" ]; then
+              skipped=$((skipped + 1))
+              summary_row "${link}" skipped "Not an allowed automation pull request."
+              continue
+            fi
+
+            if [ "${state}" != "OPEN" ] || [ "${draft}" != "false" ] || [ "${base_ref}" != "${DEFAULT_BRANCH}" ]; then
+              skipped=$((skipped + 1))
+              printf "| [#%s](%s) | skipped | Not an open, ready pull request against \`%s\`. |\n" "${pr_number}" "${url}" "${DEFAULT_BRANCH}" >> "${GITHUB_STEP_SUMMARY}"
+              continue
+            fi
+
+            if [ "${mergeable}" = "CONFLICTING" ] || [ "${merge_state_status}" = "DIRTY" ]; then
+              skipped=$((skipped + 1))
+              summary_row "${link}" skipped "It conflicts with main; Dependabot rebases it or its refresh rebuilds it on main, and the next run merges it."
+              continue
+            fi
+
+            validation_detail=''
+            if [ -z "${head_sha}" ]; then
+              skipped=$((skipped + 1))
+              summary_row "${link}" skipped "Could not resolve the current PR head SHA."
+              continue
+            fi
+
+            if [ "${{ github.event_name }}" = "workflow_run" ]; then
+              if [ "${TRIGGERING_HEAD_SHA:-}" != "${head_sha}" ]; then
+                skipped=$((skipped + 1))
+                summary_row "${link}" skipped "The workflow run was for an older PR head revision."
+                continue
+              fi
+              # A sweep started by a run that didn't pass only reports; it never merges.
+              if [ "${TRIGGERING_CONCLUSION}" != success ]; then
+                failure="$(failed_run "Build and Validate" "${head_sha}")"
+                if [ -n "${failure}" ]; then
+                  failed=$((failed + 1))
+                  summary_row "${link}" failed "Build and Validate ${failure% *} on its current head ${head_sha:0:7}, so it isn't merged: ${failure##* }"
+                  continue
+                fi
+                skipped=$((skipped + 1))
+                summary_row "${link}" skipped "Build and Validate didn't pass for the current PR head revision, but another run passed or is still going."
+                continue
+              fi
+              validation_detail=' Build and Validate succeeded for the current PR head revision via the triggering workflow run.'
+            else
+              validation_run="$(latest_build_validate_run "${head_sha}")"
+              if [ -z "${validation_run}" ]; then
+                failure="$(failed_run "Build and Validate" "${head_sha}")"
+                if [ -n "${failure}" ]; then
+                  failed=$((failed + 1))
+                  summary_row "${link}" failed "Build and Validate ${failure% *} on its current head ${head_sha:0:7}, so it isn't merged: ${failure##* }"
+                  continue
+                fi
+                skipped=$((skipped + 1))
+                summary_row "${link}" skipped "No successful Build and Validate run was found for the current PR head revision."
+                continue
+              fi
+
+              validation_url="$(printf '%s' "${validation_run}" | base64 --decode | jq -r '.url // ""')"
+              if [ -n "${validation_url}" ]; then
+                validation_detail=" Verified against successful Build and Validate run ${validation_url}."
+              else
+                validation_detail=' Verified against a successful Build and Validate run for the current PR head revision.'
+              fi
+            fi
+
+            # A squash makes a person's commit on the branch the bot's, so every commit must be a bot's.
+            check=0
+            verdict="$(bash scripts/release/automated-pr.sh "${DEFAULT_BRANCH}" "${head_sha}" 2>&1)" || check=$?
+            if [ "${check}" -gt 1 ]; then
+              failed=$((failed + 1))
+              summary_row "${link}" failed "Couldn't check its commits, so it wasn't merged: ${verdict}"
+              continue
+            fi
+            printf '#%s\n' "${pr_number}" >> "${RUNNER_TEMP}/merge-sweep-clean"
+            if [ "${check}" -eq 1 ]; then
+              skipped=$((skipped + 1))
+              summary_row "${link}" skipped "Left for a person to review and merge: ${verdict}"
+              continue
+            fi
+
+            approval_detail=''
+            if [ "${review_decision}" != "APPROVED" ]; then
+              if approval_output="$(gh pr review "${pr_number}" --approve --body "Approved automatically after successful validation." 2>&1)"; then
+                approval_detail=' Review approval was added automatically before merge.'
+              else
+                approval_detail=' Review approval was not added, so the merge relied on the repository rules already being satisfied.'
+                # A repository that doesn't let GITHUB_TOKEN approve pull requests is set up that way.
+                if ! grep -Fq 'GitHub Actions is not permitted to approve pull requests' <<<"${approval_output}"; then
+                  printf '::warning::Could not approve #%s: %s\n' "${pr_number}" "$(tail -n1 <<<"${approval_output}")"
+                  printf "#%s: Couldn't approve it before merging: %s\n" "${pr_number}" "$(tail -n1 <<<"${approval_output}")" \
+                    >> "${RUNNER_TEMP}/merge-sweep-problems"
+                fi
+              fi
+            else
+              approval_detail=' Review approval was already present before merge.'
+            fi
+
+            merge_body="$(
+              printf '%s\n\n%s\n' \
+                'Automatically merged after Build and Validate completed successfully for this automation pull request.' \
+                "Original pull request: ${url}"
+            )"
+
+            merge_args=(
+              --squash
+              --delete-branch
+              --match-head-commit "${head_sha}"
+              --subject "${title}"
+              --body "${merge_body}"
+              "${pr_number}"
+            )
+
+            if merge_once; then
+              record_merge
+              continue
+            fi
+
+            if grep -Fq 'without workflows permission' <<<"${merge_output}"; then
+              if [ -n "${AUTOMATION_AUTOMERGE_TOKEN:-}" ]; then
+                failed=$((failed + 1))
+                detail="GitHub rejected the merge because the configured automation auto-merge token does not have enough workflow permissions for this PR."
+                summary_row "${link}" failed "${detail}"
+              else
+                failed=$((failed + 1))
+                detail="This PR updates workflow files. Add an \`AUTOMATION_AUTOMERGE_TOKEN\` secret with repository contents, pull requests, and workflows write access to automate this class of PR."
+                summary_row "${link}" failed "${detail}"
+              fi
+              continue
+            fi
+
+            classify_refusal
+            if [ "${refusal}" = retry ]; then
+              if merge_once; then
+                record_merge
+                continue
+              fi
+              classify_refusal
+              if [ "${refusal}" = retry ]; then
+                refusal=failed
+                refusal_reason='GitHub refused it twice while it was open and mergeable at the validated head.'
+              fi
+            fi
+
+            said="GitHub said: $(printf '%s' "${merge_output}" | tail -n1)"
+            case "${refusal}" in
+              merged)
+                merged=$((merged + 1))
+                summary_row "${link}" merged "${refusal_reason} ${said}"
+                ;;
+              deferred)
+                deferred=$((deferred + 1))
+                summary_row "${link}" deferred "${refusal_reason} ${said}"
+                ;;
+              *)
+                failed=$((failed + 1))
+                summary_row "${link}" failed "${refusal_reason} ${said}"
+                ;;
+            esac
+          done <<< "${CANDIDATE_PRS}"
+
+          printf '\nMerged: %s\n\nDeferred: %s\n\nSkipped: %s\n\nFailed: %s\n' \
+            "${merged}" "${deferred}" "${skipped}" "${failed}" >> "${GITHUB_STEP_SUMMARY}"
+          printf 'Merged %s, deferred %s, skipped %s, failed %s.\n' \
+            "${merged}" "${deferred}" "${skipped}" "${failed}"
+
+          if [ "${failed}" -ne 0 ]; then
+            exit 1
+          fi
+
+      - name: Report when no candidate pull requests were found
+        if: steps.candidates.outputs.count == '0'
+        run: |
+          printf '## Automation Auto Merge\n\nNo open automation pull requests matched this run.\n' >> "${GITHUB_STEP_SUMMARY}"
+
+      - name: Report what needs attention
+        if: ${{ !cancelled() }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          JOB_STATUS: ${{ job.status }}
+        run: |
+          bash scripts/release/automated-pr-issue.sh "${RUNNER_TEMP}/merge-sweep-clean" \
+            "${RUNNER_TEMP}/merge-sweep-problems"
+
+  refresh:
+    name: Bring Dependabot Pull Requests Up to Date
+    # After the merge job, so it never moves the head of a pull request that job is merging.
+    needs: merge
+    if: |
+      !cancelled() &&
+      github.event_name != 'workflow_run' &&
+      github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
+    runs-on: ubuntu-latest
+    environment:
+      name: release
+      deployment: false
+    permissions:
+      contents: read
+      pull-requests: read
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+        with:
+          ref: ${{ github.event.repository.default_branch }}
+          persist-credentials: false
+
+      - name: Mint the soakes-automation token
+        id: app-token
+        uses: actions/create-github-app-token@v3
+        with:
+          client-id: Iv23liVA7zbAFiS2iLc2
+          private-key: ${{ secrets.SOAKES_AUTOMATION_PRIVATE_KEY }}
+          permission-contents: write
+          permission-pull-requests: write
+          permission-workflows: write
+
+      - name: Merge main into Dependabot pull requests that are behind it
+        env:
+          GH_TOKEN: ${{ github.token }}
+          AUTOMATION_AUTOMERGE_TOKEN: ${{ steps.app-token.outputs.token }}
+          GH_REPO: ${{ github.repository }}
+        run: bash scripts/release/refresh-stale.sh

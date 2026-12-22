@@ -1,0 +1,232 @@
+name: Release Assets
+
+on:
+  push:
+    tags:
+      - v*
+  workflow_dispatch:
+    inputs:
+      release_ref:
+        description: Release tag to publish with the current workflow definition, for example v1.0.0 or v1.0.0-rc.1
+        required: false
+        type: string
+
+concurrency:
+  group: release-${{ startsWith(github.ref, 'refs/tags/') && github.ref_name || inputs.release_ref || github.ref_name }}
+  cancel-in-progress: false
+
+env:
+  CHECKOUT_REF: ${{ github.event_name == 'workflow_dispatch' && inputs.release_ref || github.sha }}
+  RELEASE_REF: ${{ github.event_name == 'workflow_dispatch' && inputs.release_ref || github.ref_name }}
+
+permissions:
+  contents: read
+
+jobs:
+  verify-release-tag:
+    name: Verify Release Tag
+    if: |
+      startsWith(github.ref, 'refs/tags/v') ||
+      (github.event_name == 'workflow_dispatch' && startsWith(inputs.release_ref || '', 'v'))
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+          ref: ${{ env.CHECKOUT_REF }}
+
+      - name: Ensure release tag points to main
+        env:
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+        run: |
+          default_branch="${DEFAULT_BRANCH}"
+          release_commit="$(git rev-parse HEAD^0)"
+
+          git fetch origin "${default_branch}:refs/remotes/origin/${default_branch}" --force
+          git merge-base --is-ancestor "${release_commit}" "refs/remotes/origin/${default_branch}"
+
+      - name: Ensure source versions match release target
+        run: bash scripts/release/check-version-consistency.sh "${RELEASE_REF}"
+
+  build:
+    name: Build Python Distributions
+    if: |
+      startsWith(github.ref, 'refs/tags/v') ||
+      (github.event_name == 'workflow_dispatch' && startsWith(inputs.release_ref || '', 'v'))
+    runs-on: ubuntu-latest
+    needs:
+      - verify-release-tag
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+          ref: ${{ env.CHECKOUT_REF }}
+
+      - name: Set up Python
+        uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+
+      - name: Build the sdist and wheel
+        run: |
+          python -m pip install --upgrade pip build
+          python -m build
+
+      # A candidate carries the version it will be released as.
+      - name: Check the distributions carry the release's version
+        run: |
+          version="${RELEASE_REF#v}"
+          version="${version%%-rc.*}"
+          test -s "dist/ansible_tools-${version}.tar.gz"
+          test -s "dist/ansible_tools-${version}-py3-none-any.whl"
+
+      - name: Upload distributions artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: python-dist
+          path: dist/*
+          if-no-files-found: error
+
+  publish:
+    name: Publish GitHub Release
+    if: |
+      startsWith(github.ref, 'refs/tags/v') ||
+      (github.event_name == 'workflow_dispatch' && startsWith(inputs.release_ref || '', 'v'))
+    runs-on: ubuntu-latest
+    needs:
+      - build
+    permissions:
+      contents: write
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+          ref: ${{ env.CHECKOUT_REF }}
+
+      - name: Classify release tag
+        id: release
+        run: |
+          ref_name="${RELEASE_REF}"
+
+          if [[ "${ref_name}" =~ ^v[0-9]+\.[0-9]+\.[0-9]+-rc\.[0-9]+$ ]]; then
+            prerelease=true
+            stable_tag="${ref_name%-rc.*}"
+          elif [[ "${ref_name}" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            prerelease=false
+            stable_tag="${ref_name}"
+          else
+            echo "Unsupported release tag format: ${ref_name}" >&2
+            exit 1
+          fi
+          previous_tag="$(bash scripts/release/previous-tag.sh "${ref_name}")"
+
+          {
+            echo "prerelease=${prerelease}"
+            echo "stable_tag=${stable_tag}"
+            echo "previous_tag=${previous_tag}"
+            echo "release_sha=$(git rev-parse HEAD)"
+          } >> "${GITHUB_OUTPUT}"
+
+      - name: Download artifacts
+        uses: actions/download-artifact@v8
+        with:
+          name: python-dist
+          path: dist
+
+      - name: Stage release assets
+        run: |
+          mkdir -p release/assets
+          while IFS= read -r -d '' file; do
+            test -s "$file"
+            base="$(basename "$file")"
+            case "${base}" in
+              ansible_tools-*.tar.gz|ansible_tools-*-py3-none-any.whl)
+                ;;
+              *)
+                continue
+                ;;
+            esac
+            if [ -e "release/assets/${base}" ]; then
+              echo "Duplicate release asset basename: ${base}" >&2
+              exit 1
+            fi
+            cp "$file" "release/assets/${base}"
+          done < <(find dist -type f -print0 | sort -z)
+
+      - name: Write release notes
+        run: |
+          bash scripts/release/generate-release-notes.sh \
+            "${{ steps.release.outputs.previous_tag }}" \
+            "${{ steps.release.outputs.release_sha }}" \
+            release/release-notes.md \
+            "${RELEASE_REF}"
+
+      - name: Generate checksums
+        run: |
+          cd release/assets
+          find . -type f ! -name 'sha256sums.txt' -print0 | sort -z | xargs -0 sha256sum > sha256sums.txt
+
+      - name: Publish release
+        env:
+          DEFAULT_GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+
+          export GH_TOKEN="${DEFAULT_GH_TOKEN}"
+          release_ref="${RELEASE_REF}"
+
+          orphan_draft_ids="$(
+            gh api "repos/${GITHUB_REPOSITORY}/releases?per_page=100" \
+              --jq ".[] | select(.draft == true and .tag_name == \"${release_ref}\" and (.html_url | contains(\"/releases/tag/untagged-\"))) | .id" || true
+          )"
+          if [ -n "${orphan_draft_ids}" ]; then
+            while IFS= read -r release_id; do
+              [ -n "${release_id}" ] || continue
+              gh api -X DELETE "repos/${GITHUB_REPOSITORY}/releases/${release_id}"
+            done <<< "${orphan_draft_ids}"
+          fi
+
+          mapfile -t assets < <(find release/assets -maxdepth 1 -type f | sort)
+          if [ "${#assets[@]}" -eq 0 ]; then
+            echo "No release assets were staged for upload" >&2
+            exit 1
+          fi
+
+          if gh release view "${release_ref}" >/dev/null 2>&1; then
+            gh release upload "${release_ref}" --clobber "${assets[@]}"
+
+            edit_args=(
+              --draft=false
+              --title "${release_ref}"
+              --notes-file release/release-notes.md
+            )
+            if [ "${{ steps.release.outputs.prerelease }}" = "true" ]; then
+              edit_args+=(--prerelease)
+            else
+              edit_args+=(--latest)
+            fi
+
+            gh release edit "${release_ref}" "${edit_args[@]}"
+            exit 0
+          fi
+
+          create_args=(
+            --title "${release_ref}"
+            --notes-file release/release-notes.md
+            --verify-tag
+          )
+          if [ "${{ steps.release.outputs.prerelease }}" = "true" ]; then
+            create_args+=(--prerelease)
+          else
+            create_args+=(--latest)
+          fi
+
+          gh release create "${release_ref}" "${assets[@]}" "${create_args[@]}"
