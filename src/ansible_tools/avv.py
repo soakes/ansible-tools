@@ -15,7 +15,7 @@ from ruamel.yaml import YAMLError
 from ruamel.yaml.nodes import MappingNode, SequenceNode
 
 PROGRAM_NAME = "ansible-inline-vault-view"
-PROGRAM_VERSION = "1.0.0"
+PROGRAM_VERSION = "1.0.1"
 VAULT_CMD = ["ansible-vault", "decrypt"]
 VAULT_ENV = os.environ.copy()
 VAULT_ENV.setdefault("ANSIBLE_LOCAL_TEMP", "/tmp")
