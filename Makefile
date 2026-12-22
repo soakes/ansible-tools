@@ -1,7 +1,7 @@
 PYTHON ?= python3
 CODE := src tests scripts
 
-.PHONY: fmt fmt-check lint test smoke build readme-hero clean
+.PHONY: fmt fmt-check lint test smoke version-check build readme-hero clean
 
 fmt:
 	$(PYTHON) -m black $(CODE)
@@ -21,6 +21,9 @@ smoke:
 	avs --version
 	avv --help >/dev/null
 	avs --help >/dev/null
+
+version-check:
+	bash scripts/release/check-version-consistency.sh
 
 build:
 	$(PYTHON) -m build

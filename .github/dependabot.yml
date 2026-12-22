@@ -1,0 +1,37 @@
+version: 2
+updates:
+  - package-ecosystem: github-actions
+    directory: /
+    open-pull-requests-limit: 10
+    schedule:
+      interval: daily
+    allow:
+      - dependency-name: "*"
+        update-types:
+          - "version-update:semver-major"
+          - "version-update:semver-minor"
+          - "version-update:semver-patch"
+    commit-message:
+      prefix: "ci"
+    labels:
+      - dependencies
+      - github-actions
+
+  # Raising the lower bound in pyproject.toml is what moves the formula's pin.
+  - package-ecosystem: pip
+    directory: /
+    open-pull-requests-limit: 10
+    versioning-strategy: increase
+    schedule:
+      interval: daily
+    allow:
+      - dependency-name: "*"
+        update-types:
+          - "version-update:semver-major"
+          - "version-update:semver-minor"
+          - "version-update:semver-patch"
+    commit-message:
+      prefix: "deps"
+    labels:
+      - dependencies
+      - python
