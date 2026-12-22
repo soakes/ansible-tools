@@ -11,6 +11,13 @@
   restructure them, split them into modules or share code between them.
 - The package version is `__version__` in `src/ansible_tools/__init__.py`, which
   `pyproject.toml` reads. Each script's `--version` prints its own `PROGRAM_VERSION`.
+- `scripts/release/render_formula.py <url> <sha256>` prints the Homebrew formula. Each
+  runtime dependency becomes a resource pinned to the version its lower bound in
+  `pyproject.toml` names, with that release's sdist from PyPI, so keep runtime
+  dependencies as `name>=version` and raise the bound to move the pin. It refuses a
+  dependency that has dependencies of its own, which have to be added as resources by
+  hand. The formula depends on Homebrew's `ansible`, and on the `python@3.x` that
+  formula uses: move `depends_on "python@3.15"` when Homebrew's `ansible` moves.
 - This repository is Simon's own and public. Nothing in it names or links to any
   company, host or infrastructure: examples, tests and docs use made-up paths such as
   `group_vars/all/secrets.yml` and throwaway values.
@@ -44,6 +51,12 @@
   `make test` and `make smoke`. `make fmt` runs black.
 - In an interactive shell, an `avv` or `avs` alias or an older install on `PATH` can
   shadow the one you're testing, so run `.venv/bin/avv` or `python -m ansible_tools.avv`.
+- Render the formula against a local build to check it:
+  ```bash
+  python3 -m build --sdist --outdir /tmp/ansible-tools-dist
+  python3 scripts/release/render_formula.py "file:///tmp/ansible-tools-dist/ansible_tools-<version>.tar.gz" "$(shasum -a 256 /tmp/ansible-tools-dist/ansible_tools-<version>.tar.gz | cut -c1-64)"
+  ```
+
 ## Testing Expectations
 
 - Tests use stdlib `unittest`. `tests/support.py` has `AnsibleVaultTest`, which runs the
@@ -66,7 +79,7 @@
   Environment, workflow commits and tags as
   `soakes-automation[bot] <372383869+soakes-automation[bot]@users.noreply.github.com>`,
   soakes' copy of `automated-only.sh`, and stable releases publishing
-  `Formula/ansible-tools.rb` into soakes/homebrew-tap. Nobody
+  `Formula/ansible-tools.rb` into soakes/homebrew-tap with `render_formula.py`. Nobody
   commits or tags as the App by hand.
 - The pipeline's `dependabot.yml` should give pip updates `versioning-strategy: increase`,
   so each new release of a runtime dependency raises its lower bound in `pyproject.toml`

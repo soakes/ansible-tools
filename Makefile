@@ -1,5 +1,5 @@
 PYTHON ?= python3
-CODE := src tests
+CODE := src tests scripts
 
 .PHONY: fmt fmt-check lint test smoke build clean
 
