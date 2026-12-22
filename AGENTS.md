@@ -124,11 +124,11 @@
   failed before the stable tag was pushed.
 - Publish Homebrew Formula runs on stable tags. It renders `Formula/ansible-tools.rb`
   with `render_formula.py` from the release's sdist and its checksum in `sha256sums.txt`,
-  and pushes it to soakes/homebrew-tap, overwriting the tap's copy, so change the formula
+  and commits it to soakes/homebrew-tap, overwriting the tap's copy, so change the formula
   in `render_formula.py`. The sdist isn't byte-reproducible: if Release Assets is ever
   run again for a stable tag, run Publish Homebrew Formula for it afterwards, or the
   formula's checksum won't match the release.
-- Workflows commit, tag, merge and push to the tap as the soakes-automation GitHub App
+- Workflows commit, tag, merge and write to the tap as the soakes-automation GitHub App
   (client ID `Iv23liVA7zbAFiS2iLc2`). Each job mints a token just before it needs one with
   `actions/create-github-app-token`, from `SOAKES_AUTOMATION_PRIVATE_KEY` in the `release`
   Environment, which admits only `main` and `v*` tags, and first checks that the key isn't
@@ -137,8 +137,10 @@
   and on the tap, and Pull requests write for the merge sweep. What it makes is authored
   `soakes-automation[bot] <372383869+soakes-automation[bot]@users.noreply.github.com>`;
   `automated-only.sh` trusts that email, so nobody uses the App's key by hand.
-- The metadata commit goes to `main` through GitHub's `createCommitOnBranch`
-  (`github-commit.sh`), so GitHub signs it. Never `git push` a commit to `main` from a
+- The metadata commit to `main` and the formula commit to the tap go through GitHub's
+  `createCommitOnBranch` (`github-commit.sh`), so GitHub signs them. Publish Homebrew
+  Formula takes the script from the workflow's own commit and runs it in its clone of the
+  tap with `GH_REPO` set to it. Never `git push` a commit to `main` or the tap from a
   workflow.
 - Dependabot updates GitHub Actions as `ci:`, which doesn't release, and pip as `deps:`,
   which does. Its pip updates use `versioning-strategy: increase`, so each new release of

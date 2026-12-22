@@ -121,6 +121,16 @@ jobs:
             "https://github.com/${GITHUB_REPOSITORY}/releases/download/v${VERSION}/ansible_tools-${VERSION}.tar.gz" \
             "${SHA256}" > "${RUNNER_TEMP}/ansible-tools.rb"
 
+      # The workflow's own commit, since a replayed older tag may not have the script.
+      - name: Check out the tap commit script
+        uses: actions/checkout@v7
+        with:
+          ref: ${{ github.workflow_sha }}
+          path: .tap-commit
+          sparse-checkout: scripts/release/github-commit.sh
+          sparse-checkout-cone-mode: false
+          persist-credentials: false
+
       - name: Mint the soakes-automation token
         id: app-token
         uses: actions/create-github-app-token@v3
@@ -151,11 +161,18 @@ jobs:
           git add Formula/ansible-tools.rb
           git diff --cached --quiet && echo "No formula changes" && exit 0
           git commit -m "chore: update ansible-tools formula for v${version}"
-          git remote set-url origin "https://x-access-token:${GH_TOKEN}@github.com/${tap_repo}.git"
+          branch="$(git branch --show-current)"
           # Other tools publish to the same tap, but never to this formula's file, so a rebase is safe.
           for attempt in $(seq 1 5); do
-            git push && exit 0
-            echo "Push rejected (attempt ${attempt}/5); rebasing onto the tap's latest commit..."
+            status=0
+            GH_REPO="${tap_repo}" bash "${GITHUB_WORKSPACE}/.tap-commit/scripts/release/github-commit.sh" \
+              "${branch}" "$(git rev-parse HEAD^)" HEAD || status=$?
+            if [ "${status}" -eq 0 ]; then
+              exit 0
+            elif [ "${status}" -ne 3 ]; then
+              exit 1
+            fi
+            echo "The tap moved on (attempt ${attempt}/5); rebasing onto its latest commit..."
             sleep $((attempt * 5))
             git pull --rebase
           done
