@@ -1,4 +1,5 @@
 import os
+import re
 import shutil
 import subprocess
 import unittest
@@ -13,6 +14,9 @@ VERSION_FILES = (
     "src/ansible_tools/avv.py",
     "src/ansible_tools/avs.py",
 )
+# The fixture's version files always say this, whatever the repository's say now.
+VERSION = "1.0.0"
+VERSION_LINE = re.compile(r'^(__version__|PROGRAM_VERSION) = "[^"]*"$', re.MULTILINE)
 PERSON = "person@example.invalid"
 DEPENDABOT = "49699333+dependabot[bot]@users.noreply.github.com"
 
@@ -44,10 +48,15 @@ class ReleaseRepoTest(TempDirTest):
         self.env = {**os.environ, "GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_NOSYSTEM": "1"}
         for name in VERSION_FILES:
             (self.dir / name).parent.mkdir(parents=True, exist_ok=True)
-            shutil.copyfile(ROOT / name, self.dir / name)
+            self.set_version(name, VERSION, (ROOT / name).read_text(encoding="utf-8"))
         self.git("init", "-q", "-b", "main")
         self.git("add", ".")
         self.commit("feat: add avv and avs")
+
+    def set_version(self, name: str, version: str, text: str) -> None:
+        text, count = VERSION_LINE.subn(rf'\1 = "{version}"', text, count=1)
+        self.assertEqual(count, 1, name)
+        (self.dir / name).write_text(text, encoding="utf-8")
 
     def git(self, *args: str) -> str:
         return subprocess.run(
@@ -77,14 +86,14 @@ class ReleaseRepoTest(TempDirTest):
 
 class NextReleaseTest(ReleaseRepoTest):
     def test_the_first_release_is_the_version_the_package_says(self) -> None:
-        for tags in ([], ["v1.0.0-rc.1"]):
+        for tags in ([], [f"v{VERSION}-rc.1"]):
             with self.subTest(tags=tags):
                 for tag in tags:
                     self.git("tag", tag)
                 release = self.outputs("next-release.sh")
                 self.assertEqual(
                     (release["release_required"], release["next_tag"], release["bump"]),
-                    ("true", "v1.0.0", "bootstrap"),
+                    ("true", f"v{VERSION}", "bootstrap"),
                 )
 
     def test_commit_types_decide_the_next_release(self) -> None:
@@ -131,15 +140,16 @@ class VersionMetadataTest(ReleaseRepoTest):
         self.assertEqual(self.git("diff", "--name-only").splitlines(), sorted(VERSION_FILES))
 
     def test_the_check_refuses_any_version_out_of_step(self) -> None:
-        self.assertEqual(self.script("check-version-consistency.sh", "v1.0.0-rc.2").returncode, 0)
+        self.assertEqual(
+            self.script("check-version-consistency.sh", f"v{VERSION}-rc.2").returncode, 0
+        )
         self.assertNotEqual(self.script("check-version-consistency.sh", "v1.0.1").returncode, 0)
         for name in VERSION_FILES:
             with self.subTest(name=name):
-                path = self.dir / name
-                text = path.read_text(encoding="utf-8")
-                path.write_text(text.replace('"1.0.0"', '"1.0.1"', 1), encoding="utf-8")
+                text = (self.dir / name).read_text(encoding="utf-8")
+                self.set_version(name, "1.0.1", text)
                 self.assertNotEqual(self.script("check-version-consistency.sh").returncode, 0)
-                path.write_text(text, encoding="utf-8")
+                self.set_version(name, VERSION, text)
 
 
 @unittest.skipUnless(shutil.which("jq"), "no jq")
