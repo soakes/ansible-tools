@@ -100,7 +100,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: bash scripts/release/automated-only.sh "${{ steps.release.outputs.previous_tag }}" "${RELEASE_SHA}" >> "${GITHUB_OUTPUT}"
 
-      - name: Mint the soakes-automation token
+      - name: Mint the App token
         id: app-token
         if: steps.existing.outputs.release_required == 'true' && steps.release.outputs.release_required == 'true'
         uses: actions/create-github-app-token@v3
@@ -140,8 +140,8 @@ jobs:
             exit 1
           fi
 
-          git config user.name "soakes-automation[bot]"
-          git config user.email "372383869+soakes-automation[bot]@users.noreply.github.com"
+          git config user.name "soakes[bot]"
+          git config user.email "372383869+soakes[bot]@users.noreply.github.com"
           git add src/ansible_tools/__init__.py src/ansible_tools/avv.py src/ansible_tools/avs.py
           git commit -m "chore(release): update release metadata for ${{ steps.candidate.outputs.stable_tag }}"
 
@@ -168,8 +168,8 @@ jobs:
           set -euo pipefail
 
           push_token="${RELEASE_AUTOMATION_TOKEN:-${DEFAULT_GH_TOKEN}}"
-          git config user.name "soakes-automation[bot]"
-          git config user.email "372383869+soakes-automation[bot]@users.noreply.github.com"
+          git config user.name "soakes[bot]"
+          git config user.email "372383869+soakes[bot]@users.noreply.github.com"
           git tag -a "${{ steps.candidate.outputs.candidate_tag }}" -m "Release candidate ${{ steps.candidate.outputs.candidate_tag }}"
           if ! git push "https://x-access-token:${push_token}@github.com/${GITHUB_REPOSITORY}.git" "refs/tags/${{ steps.candidate.outputs.candidate_tag }}" 2>push.err; then
             cat push.err >&2
@@ -208,7 +208,7 @@ jobs:
 
       # The candidate's publish workflows passed, so the same commit becomes the stable release.
       # Installation tokens last an hour, and the wait above can be long, so this one is new.
-      - name: Mint the soakes-automation token
+      - name: Mint the App token
         id: app-token-stable
         if: steps.existing.outputs.release_required == 'true' && steps.release.outputs.release_required == 'true' && steps.metadata.outputs.updated != 'true' && steps.authors.outputs.automated_only == 'true'
         uses: actions/create-github-app-token@v3
@@ -231,8 +231,8 @@ jobs:
             exit 1
           fi
 
-          git config user.name "soakes-automation[bot]"
-          git config user.email "372383869+soakes-automation[bot]@users.noreply.github.com"
+          git config user.name "soakes[bot]"
+          git config user.email "372383869+soakes[bot]@users.noreply.github.com"
           git tag -a "${{ steps.candidate.outputs.stable_tag }}" "${RELEASE_SHA}" -m "Release ${{ steps.candidate.outputs.stable_tag }}"
           git push "https://x-access-token:${RELEASE_AUTOMATION_TOKEN}@github.com/${GITHUB_REPOSITORY}.git" \
             "refs/tags/${{ steps.candidate.outputs.stable_tag }}"
