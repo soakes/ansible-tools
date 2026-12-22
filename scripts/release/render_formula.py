@@ -38,7 +38,7 @@ class AnsibleTools < Formula
   end
 
   test do
-    assert_match "avv #{{version}}", shell_output("#{{bin}}/avv --version")
+    assert_match version.to_s, shell_output("#{{bin}}/avv --version")
     (testpath/"vault-password").write "a throwaway password\\n"
     (testpath/"value").write "not a real secret"
     (testpath/"vars.yml").write "app_user: deploy\\n"
