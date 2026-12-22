@@ -1,0 +1,86 @@
+[build-system]
+requires = ["setuptools>=84"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "ansible-tools"
+dynamic = ["version"]
+description = "View and set inline !vault values in Ansible YAML files."
+readme = "README.md"
+requires-python = ">=3.12"
+license = "MIT"
+license-files = ["LICENSE"]
+authors = [
+  { name = "Simon Oakes" },
+]
+keywords = [
+  "ansible",
+  "ansible-vault",
+  "cli",
+  "secrets",
+  "yaml",
+]
+classifiers = [
+  "Development Status :: 4 - Beta",
+  "Environment :: Console",
+  "Intended Audience :: System Administrators",
+  "Programming Language :: Python :: 3",
+  "Programming Language :: Python :: 3.12",
+  "Programming Language :: Python :: 3.13",
+  "Programming Language :: Python :: 3.14",
+  "Programming Language :: Python :: 3.15",
+  "Topic :: Security :: Cryptography",
+  "Topic :: Utilities",
+]
+dependencies = [
+  "ruamel.yaml>=0.19.1",
+]
+
+[project.optional-dependencies]
+dev = [
+  "ansible-core",
+  "black",
+  "build",
+  "pylint",
+  "ruff",
+]
+
+[project.scripts]
+avv = "ansible_tools.avv:main"
+avs = "ansible_tools.avs:main"
+
+[project.urls]
+Homepage = "https://github.com/soakes/ansible-tools"
+Issues = "https://github.com/soakes/ansible-tools/issues"
+Source = "https://github.com/soakes/ansible-tools"
+
+[tool.setuptools.dynamic]
+version = { attr = "ansible_tools.__version__" }
+
+[tool.black]
+line-length = 100
+target-version = ["py312"]
+
+[tool.ruff]
+line-length = 100
+target-version = "py312"
+
+[tool.ruff.lint]
+select = ["B", "E", "F", "I"]
+
+[tool.pylint.main]
+py-version = "3.12"
+recursive = true
+
+[tool.pylint.format]
+max-line-length = 100
+
+[tool.pylint.messages_control]
+# Docstrings only where the code can't speak for itself.
+# avv and avs are deliberately standalone scripts, so they repeat a few lines.
+disable = [
+  "duplicate-code",
+  "missing-class-docstring",
+  "missing-function-docstring",
+  "missing-module-docstring",
+]
