@@ -27,7 +27,7 @@
 # author's profile, which anyone can set to "dependabot[bot]", but the email is the account's
 # ID-prefixed noreply address, which nobody else can claim.
 #
-# The repositories' own workflows commit as soakes-automation[bot], the GitHub App installed on
+# The repositories' own workflows commit as soakes[bot], the GitHub App installed on
 # them; github-actions[bot] covers anything squash-merged from a pull request GITHUB_TOKEN opened.
 # Nobody signs in as the App, but its private key mints tokens that can commit as it, so it's
 # trusted here only because that key is kept in the repositories' release Environments and nobody
@@ -48,7 +48,7 @@ commits() {
       automated["49699333+dependabot[bot]@users.noreply.github.com"] = 1
       automated["29139614+renovate[bot]@users.noreply.github.com"] = 1
       automated["41898282+github-actions[bot]@users.noreply.github.com"] = 1
-      automated["372383869+soakes-automation[bot]@users.noreply.github.com"] = 1
+      automated["372383869+soakes[bot]@users.noreply.github.com"] = 1
     }
     {
       commit = $1

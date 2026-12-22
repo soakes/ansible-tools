@@ -131,7 +131,7 @@ jobs:
           sparse-checkout-cone-mode: false
           persist-credentials: false
 
-      - name: Mint the soakes-automation token
+      - name: Mint the App token
         id: app-token
         uses: actions/create-github-app-token@v3
         with:
@@ -156,8 +156,8 @@ jobs:
           cp "${RUNNER_TEMP}/ansible-tools.rb" "${tmpdir}/tap/Formula/ansible-tools.rb"
 
           cd "${tmpdir}/tap"
-          git config user.name "soakes-automation[bot]"
-          git config user.email "372383869+soakes-automation[bot]@users.noreply.github.com"
+          git config user.name "soakes[bot]"
+          git config user.email "372383869+soakes[bot]@users.noreply.github.com"
           git add Formula/ansible-tools.rb
           git diff --cached --quiet && echo "No formula changes" && exit 0
           git commit -m "chore: update ansible-tools formula for v${version}"

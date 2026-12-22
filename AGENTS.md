@@ -114,7 +114,7 @@
   with the sdist, the wheel and `sha256sums.txt`, a candidate as a prerelease.
 - Once the candidate is published, the same run asks `automated-only.sh` whether every
   release-bearing commit since the last stable tag came from Dependabot, Renovate,
-  `github-actions[bot]` or `soakes-automation[bot]`. A commit counts only when GitHub
+  `github-actions[bot]` or `soakes[bot]`. A commit counts only when GitHub
   signed it as well as named it: its author email is one the script lists, GitHub's
   commits API reports it verified, and GitHub's `web-flow` committed it, as on a squash
   merge. The step needs `GH_TOKEN`, and a commit it gets no answer about counts as a
@@ -128,14 +128,14 @@
   in `render_formula.py`. The sdist isn't byte-reproducible: if Release Assets is ever
   run again for a stable tag, run Publish Homebrew Formula for it afterwards, or the
   formula's checksum won't match the release.
-- Workflows commit, tag, merge and write to the tap as the soakes-automation GitHub App
+- Workflows commit, tag, merge and write to the tap as the soakes GitHub App
   (client ID `Iv23liVA7zbAFiS2iLc2`). Each job mints a token just before it needs one with
   `actions/create-github-app-token`, from `SOAKES_AUTOMATION_PRIVATE_KEY` in the `release`
   Environment, which admits only `main` and `v*` tags, and first checks that the key isn't
   empty. A commit or tag made with `GITHUB_TOKEN` starts no workflows, so metadata commits
   and stable tags fail without the App. The App needs Contents and Workflows write here
   and on the tap, and Pull requests write for the merge sweep. What it makes is authored
-  `soakes-automation[bot] <372383869+soakes-automation[bot]@users.noreply.github.com>`;
+  `soakes[bot] <372383869+soakes[bot]@users.noreply.github.com>`;
   `automated-only.sh` trusts that email, so nobody uses the App's key by hand.
 - The metadata commit to `main` and the formula commit to the tap go through GitHub's
   `createCommitOnBranch` (`github-commit.sh`), so GitHub signs them. Publish Homebrew

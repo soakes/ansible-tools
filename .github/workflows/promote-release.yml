@@ -75,7 +75,7 @@ jobs:
             echo "release_sha=${release_sha}"
           } >> "${GITHUB_OUTPUT}"
 
-      - name: Mint the soakes-automation token
+      - name: Mint the App token
         id: app-token
         uses: actions/create-github-app-token@v3
         with:
@@ -97,8 +97,8 @@ jobs:
             exit 1
           fi
 
-          git config user.name "soakes-automation[bot]"
-          git config user.email "372383869+soakes-automation[bot]@users.noreply.github.com"
+          git config user.name "soakes[bot]"
+          git config user.email "372383869+soakes[bot]@users.noreply.github.com"
           git tag -a "${{ steps.promote.outputs.stable_tag }}" "${{ steps.promote.outputs.release_sha }}" \
             -m "Promote ${{ steps.promote.outputs.prerelease_tag }} to ${{ steps.promote.outputs.stable_tag }}"
           git push "https://x-access-token:${RELEASE_AUTOMATION_TOKEN}@github.com/${GITHUB_REPOSITORY}.git" \
