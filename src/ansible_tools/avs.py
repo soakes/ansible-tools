@@ -19,7 +19,7 @@ import ruamel.yaml
 from ruamel.yaml import YAMLError
 
 PROGRAM_NAME = "ansible-inline-vault-set"
-PROGRAM_VERSION = "1.0.1"
+PROGRAM_VERSION = "1.1.0"
 VAULT_OPTS = []
 VAULT_ENV = os.environ.copy()
 VAULT_ENV.setdefault("ANSIBLE_LOCAL_TEMP", "/tmp")
