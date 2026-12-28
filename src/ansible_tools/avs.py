@@ -2,10 +2,12 @@
 
 """ansible-inline-vault-set (avs).
 
-Set one top-level key in a YAML file to an inline ``!vault`` value, asking for it without echo.
+Set one key in a YAML file to an inline ``!vault`` value, asking for it without echo. A dotted
+path such as ``app.db.password`` sets a key inside nested mappings.
 """
 
 import argparse
+import copy
 import getpass
 import os
 import re
@@ -22,8 +24,10 @@ VAULT_OPTS = []
 VAULT_ENV = os.environ.copy()
 VAULT_ENV.setdefault("ANSIBLE_LOCAL_TEMP", "/tmp")
 KEY_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
-# A sequence under a top-level key may start at column 0.
+# A sequence under a key may start at the key's own indent.
 SEQUENCE_ITEM_RE = re.compile(r"-(\s|$)")
+# How much further in a new mapping's keys go than their parent.
+NEW_INDENT = 2
 # getpass prints this when it has no terminal and reads the password from stdin instead.
 NO_TTY_WARNING = "Password input may be echoed"
 
@@ -52,16 +56,21 @@ def _vault(args, data):
     return proc.stdout.decode("utf-8")
 
 
-def _block_end(lines, start):
+def _indent(line):
+    """How far in the line starts."""
+    return len(line) - len(line.lstrip(" \t"))
+
+
+def _block_end(lines, start, indent=0):
     """Index after the key's own lines.
 
-    Stops at the next top-level key, leaving blank lines and comments before it.
+    Stops at the next key at the same indent or less, leaving blank lines and comments before it.
     """
     end = start + 1
     while end < len(lines) and (
-        lines[end][:1] in (" ", "\t")
-        or not lines[end].strip()
-        or SEQUENCE_ITEM_RE.match(lines[end])
+        not lines[end].strip()
+        or _indent(lines[end]) > indent
+        or (_indent(lines[end]) == indent and SEQUENCE_ITEM_RE.match(lines[end][indent:]))
     ):
         end += 1
     while end > start + 1 and not lines[end - 1].strip():
@@ -87,17 +96,62 @@ def _read_text(path):
         return handle.read()
 
 
-def _key_starts(lines, key):
-    """Indexes of the lines that start the top-level key."""
-    return [i for i, line in enumerate(lines) if re.match(rf"{re.escape(key)}\s*:", line)]
+def _key_starts(lines, key, indent=0, lo=0, hi=None):
+    """Indexes of the lines in lines[lo:hi] that start key at exactly this indent."""
+    start = re.compile(rf" {{{indent}}}{re.escape(key)}\s*:")
+    return [i for i in range(lo, len(lines) if hi is None else hi) if start.match(lines[i])]
+
+
+def _child_indent(lines, lo, hi, parent_indent):
+    """The indent of the first key in a mapping's block."""
+    for line in lines[lo:hi]:
+        if line.strip() and not line.lstrip().startswith("#"):
+            return _indent(line)
+    return parent_indent + NEW_INDENT
+
+
+def _locate(path, lines, keys):
+    """Find the keys' lines; refuse a duplicate or a mapping avs can't edit in place.
+
+    Returns how many of the keys exist, then either the last key's line and indent, or
+    the line a new key goes before and the indent it takes.
+    """
+    indent, lo, hi, start = 0, 0, len(lines), 0
+    for depth, key in enumerate(keys):
+        name = ".".join(keys[: depth + 1])
+        if depth:
+            indent = _child_indent(lines, lo, hi, indent)
+        starts = _key_starts(lines, key, indent, lo, hi)
+        if len(starts) > 1:
+            raise AvsError(f"{name} appears more than once in {path}")
+        if not starts:
+            return depth, hi, indent
+        start = starts[0]
+        if depth < len(keys) - 1 and not re.match(
+            rf" {{{indent}}}{re.escape(key)}\s*:\s*(#.*)?$", lines[start].rstrip("\r\n")
+        ):
+            raise AvsError(f"{name} isn't written as an indented mapping, so avs can't edit it")
+        lo, hi = start + 1, _block_end(lines, start, indent)
+    return len(keys), start, indent
+
+
+def _check_parents(data, keys):
+    """Refuse a path through a value that isn't a mapping."""
+    node = data
+    for depth, key in enumerate(keys[:-1]):
+        if key not in node:
+            return
+        node = node[key]
+        if not isinstance(node, dict):
+            raise AvsError(f"{'.'.join(keys[: depth + 1])} isn't a mapping")
 
 
 def check_file(path, key):
     """Refuse before the value is asked for if the file can't take it."""
     text = _read_text(path)
-    _load(text)
-    if len(_key_starts(text.splitlines(), key)) > 1:
-        raise AvsError(f"{key} appears more than once in {path}")
+    keys = key.split(".")
+    _check_parents(_load(text), keys)
+    _locate(path, text.splitlines(), keys)
 
 
 def _read_value(from_file):
@@ -123,33 +177,42 @@ def set_key(path, key, value):  # pylint: disable=too-many-locals
     path = os.path.realpath(path)
     text = _read_text(path)
     before = _load(text)
+    keys = key.split(".")
+    _check_parents(before, keys)
     lines = text.splitlines(keepends=True)
-    starts = _key_starts(lines, key)
-    if len(starts) > 1:
-        raise AvsError(f"{key} appears more than once in {path}")
+    found, at, indent = _locate(path, lines, keys)
 
     eol = "\r\n" if "\r\n" in text else "\n"
-    block = _vault(["encrypt_string", "--stdin-name", key], value)
+    block = _vault(["encrypt_string", "--stdin-name", keys[-1]], value)
     if not block.endswith("\n"):
         block += "\n"
-    block = block.replace("\n", eol)
-    if starts:
-        start = starts[0]
-        lines[start : _block_end(lines, start)] = [block]
+    parents = keys[found:-1]
+    leaf = indent + NEW_INDENT * len(parents)
+    block = "".join(
+        [f"{' ' * (indent + NEW_INDENT * i)}{k}:\n" for i, k in enumerate(parents)]
+        + [" " * leaf + line for line in block.splitlines(keepends=True)]
+    ).replace("\n", eol)
+    if found == len(keys):
+        lines[at : _block_end(lines, at, indent)] = [block]
         action = "replaced"
     else:
-        if lines and not lines[-1].endswith("\n"):
-            lines[-1] += eol
-        lines.append(block)
+        if at and not lines[at - 1].endswith("\n"):
+            lines[at - 1] += eol
+        lines.insert(at, block)
         action = "added"
     new_text = "".join(lines)
 
     after = _load(new_text)
-    if {k: v for k, v in after.items() if k != key} != {
-        k: v for k, v in before.items() if k != key
-    }:
+    stored = after
+    for k in keys:
+        stored = stored.get(k) if isinstance(stored, dict) else None
+    expected = copy.deepcopy(before)
+    node = expected
+    for k in keys[:-1]:
+        node = node.setdefault(k, {})
+    node[keys[-1]] = stored
+    if after != expected:
         raise AvsError("another key would have changed; nothing was changed")
-    stored = after.get(key)
     if not (isinstance(stored, tuple) and stored[0] == "vault"):
         raise AvsError("the new value didn't parse as !vault; nothing was changed")
     if _vault(["decrypt"], stored[1] + "\n") != value:
@@ -173,16 +236,19 @@ def parse_args():
     """Parse command-line arguments."""
     parser = argparse.ArgumentParser(
         prog=PROGRAM_NAME,
-        description="Set a top-level key in a YAML file to an inline !vault value.",
+        description="Set a key in a YAML file to an inline !vault value.",
         epilog=(
             "Examples:\n"
             "  avs group_vars/all/secrets.yml db_password\n"
+            "  avs group_vars/all/secrets.yml app.db.password\n"
             "  avs --from-file app.pem group_vars/all/secrets.yml app_private_key"
         ),
         formatter_class=argparse.RawTextHelpFormatter,
     )
     parser.add_argument("file", help="YAML file to change.")
-    parser.add_argument("key", help="Top-level key to set.")
+    parser.add_argument(
+        "key", help="Key to set; a dotted path such as app.db.password sets a nested one."
+    )
     parser.add_argument(
         "--from-file",
         dest="from_file",
@@ -210,8 +276,8 @@ def main():  # pylint: disable=too-many-return-statements
     """Program entrypoint."""
     try:
         args = parse_args()
-        if not KEY_RE.match(args.key):
-            raise AvsError(f"{args.key} isn't a plain top-level key")
+        if not all(KEY_RE.match(k) for k in args.key.split(".")):
+            raise AvsError(f"{args.key} isn't a plain key or a dotted path of them")
         if not os.path.isfile(args.file):
             print(f"error: file not found: {args.file} (cwd: {os.getcwd()})", file=sys.stderr)
             return 2

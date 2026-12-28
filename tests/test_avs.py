@@ -6,6 +6,18 @@ from support import AnsibleVaultTest
 # lines, which an ansible-vault with no password source would take as its password.
 SECRET = "same line\nsame line\nthe rest of a throwaway secret\n"
 VARS = "# Settings\napp_user: deploy\napp_password: old\n\n# Lists\nhosts:\n- one\n- two\nlast: 1\n"
+NESTED = (
+    "app:\n"
+    "  user: deploy\n"
+    "  db:\n"
+    "    password: old\n"
+    "    hosts:\n"
+    "    - one\n"
+    "  # Kept by hand\n"
+    "  note: hi\n"
+    "other:\n"
+    "  password: keep\n"
+)
 
 
 class AvsTest(AnsibleVaultTest):
@@ -71,3 +83,59 @@ class AvsTest(AnsibleVaultTest):
         self.assertIn("no terminal to ask on", result.stderr)
         self.assertNotIn("same line", result.stdout + result.stderr)
         self.assertEqual((self.dir / "vars.yml").read_text(), VARS)
+
+    def test_replaces_a_nested_key_in_place(self) -> None:
+        self.write("vars.yml", NESTED)
+        result = self.set("vars.yml", "app.db.password")
+        self.assertEqual(
+            (result.returncode, result.stdout), (0, "app.db.password replaced in vars.yml\n")
+        )
+        after = (self.dir / "vars.yml").read_text()
+        head, tail = NESTED.split("    password: old\n")
+        self.assertTrue(after.startswith(head + "    password: !vault |\n"))
+        self.assertTrue(after.endswith(tail))
+        shown = self.run_tool("avv", "vars.yml").stdout
+        self.assertIn(
+            '    password: "same line\\nsame line\\nthe rest of a throwaway secret\\n"\n', shown
+        )
+        self.assertIn("  password: keep\n", shown)
+
+    def test_replaces_a_nested_sequence_at_its_keys_indent(self) -> None:
+        self.write("vars.yml", NESTED)
+        result = self.set("vars.yml", "app.db.hosts", "throwaway")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        after = (self.dir / "vars.yml").read_text()
+        head, tail = NESTED.split("    hosts:\n    - one\n")
+        self.assertTrue(after.startswith(head + "    hosts: !vault |\n"))
+        self.assertTrue(after.endswith(tail))
+
+    def test_adds_after_the_siblings_and_makes_missing_parents(self) -> None:
+        self.write("vars.yml", NESTED)
+        for key in ("app.db.port", "app.cache.token", "new.deep.key"):
+            result = self.set("vars.yml", key, "throwaway")
+            self.assertEqual(
+                (result.returncode, result.stdout), (0, f"{key} added in vars.yml\n"), result.stderr
+            )
+        after = (self.dir / "vars.yml").read_text()
+        self.assertIn("    - one\n    port: !vault |\n", after)
+        self.assertIn("  note: hi\n  cache:\n    token: !vault |\n", after)
+        self.assertIn("\nnew:\n  deep:\n    key: !vault |\n", after)
+        shown = self.run_tool("avv", "vars.yml")
+        self.assertEqual(shown.returncode, 0, shown.stderr)
+        self.assertEqual(shown.stdout.count("throwaway"), 3)
+
+    def test_refuses_a_path_it_cannot_follow(self) -> None:
+        cases = (
+            ("app: 1\n", "app.password"),
+            ("app:\n- one\n", "app.password"),
+            ("app: {password: old}\n", "app.password"),
+            ("app:\n  password: 1\n  password: 2\n", "app.password"),
+            ("app:\n  password: old\n", "app..password"),
+        )
+        for text, key in cases:
+            with self.subTest(key=key, text=text):
+                self.write("vars.yml", text)
+                result = self.set("vars.yml", key)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertNotIn("same line", result.stdout + result.stderr)
+                self.assertEqual((self.dir / "vars.yml").read_text(), text)
