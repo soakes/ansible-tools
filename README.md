@@ -100,17 +100,20 @@ printing the whole file where someone else can see it.
 avs [--vault-password-file FILE] [--vault-id ID]... [--from-file FILE] FILE KEY
 ```
 
-`avs` sets the top-level `KEY` in `FILE` to an inline `!vault` value. Without
-`--from-file`, it asks for the value twice and doesn't echo what you type; leading and
-trailing spaces are dropped, so a pasted newline doesn't end up in the secret. With
+`avs` sets `KEY` in `FILE` to an inline `!vault` value. `KEY` is a top-level name such as
+`app_db_password`, or a dotted path such as `app.db.password` for a key inside nested
+mappings; each part is letters, digits and underscores. Without `--from-file`, it asks for
+the value twice and doesn't echo what you type; leading and trailing spaces are dropped,
+so a pasted newline doesn't end up in the secret. With
 `--from-file`, the value is that file's contents exactly, including any trailing newline,
 which suits keys and certificates.
 
 If `KEY` is already in the file, its lines are replaced where they are: the key's own
-line and every indented line after it, along with any sequence items at the start of a
-line that belong to it. Comments and blank lines just before the next key stay where they
-are. Otherwise the key is added at the end of the file. Nested keys aren't supported, so
-`KEY` is a plain name such as `app_db_password`.
+line and every line indented further after it, along with any sequence items at the
+key's own indent that belong to it. Comments and blank lines just before the next key stay where they
+are. Otherwise the key is added at the end of its parent's mapping, indented like the keys
+beside it, with any parent mappings it needs, or at the end of the file for a new
+top-level key.
 
 Before writing anything, `avs` checks that every other key in the file still parses to
 the same value, and that the new value decrypts back to the one you gave it. It writes the
@@ -118,7 +121,9 @@ change in one step, keeps the file's permissions and line endings, and follows a
 to the file it points at.
 
 `avs` checks the file before it asks for the value, and won't change one that isn't a
-YAML mapping or has a duplicate key. Nothing is changed when it refuses.
+YAML mapping or has a duplicate key, or where the path runs through a value that isn't a
+mapping or a mapping written on one line, such as `app: {user: deploy}`. Nothing is
+changed when it refuses.
 
 ## Vault passwords
 
